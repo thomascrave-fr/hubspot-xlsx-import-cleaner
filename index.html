@@ -234,7 +234,7 @@ td.filled{background:var(--jade-soft)!important;color:var(--jade-deep);font-weig
   <button class="nav-home" id="nav-home">← Accueil</button>
   <div class="topbar-right">
     <button class="si-btn" id="si-btn" title="Clé API Societeinfo (enrichissement du numéro de téléphone)">Societeinfo</button>
-    <span class="topbar-tag" id="topbar-tag">v24 · 12-11</span>
+    <span class="topbar-tag" id="topbar-tag">v27 · 12-24</span>
   </div>
 </header>
 
@@ -405,7 +405,7 @@ td.filled{background:var(--jade-soft)!important;color:var(--jade-deep);font-weig
 <script>
 const el = id => document.getElementById(id);
 // Version affichée en haut à droite : à incrémenter à chaque modification (vNN · MM-JJ)
-const APP_VERSION = 'v24 · 12-11';
+const APP_VERSION = 'v27 · 12-24';
 el('topbar-tag').textContent = APP_VERSION;
 
 // ============================================================
@@ -1208,6 +1208,16 @@ const Sirene = {
   DELAY_MS: 160, MIN_CONFIDENCE: 32,
   EFFECTIF: {'00':'0 salarié','01':'1 ou 2 salariés','02':'3 à 5 salariés','03':'6 à 9 salariés','11':'10 à 19 salariés','12':'20 à 49 salariés','21':'50 à 99 salariés','22':'100 à 199 salariés','31':'200 à 249 salariés','32':'250 à 499 salariés','41':'500 à 999 salariés','42':'1 000 à 1 999 salariés','51':'2 000 à 4 999 salariés','52':'5 000 à 9 999 salariés','53':'10 000 salariés et plus'},
 
+  // Effectif de l'ÉTABLISSEMENT retenu (celui du SIRET), pas de toute l'entreprise :
+  // une agence Lapeyre ne doit pas recevoir les 3 600 salariés du groupe.
+  // - tranche de l'établissement si l'API la donne (null = inconnue → vide) ;
+  // - à défaut, celle de l'entreprise seulement si elle n'a qu'un établissement ouvert.
+  trancheEtab(r, pick, siege){
+    if(pick && pick.tranche_effectif_salarie !== undefined) return pick.tranche_effectif_salarie;
+    if(pick === siege && siege.tranche_effectif_salarie !== undefined) return siege.tranche_effectif_salarie;
+    if(Number(r.nombre_etablissements_ouverts) === 1) return r.tranche_effectif_salarie;
+    return null;
+  },
   cleanStr: v => (v||'').toString().trim().replace(/\s+/g,' '),
   // Département à partir d'un code postal (gère les CEDEX et l'outre-mer)
   deptFromCp: cp => { const s=(cp||'').toString().replace(/\s/g,''); return /^9[78]\d/.test(s) ? s.slice(0,3) : s.slice(0,2); },
@@ -1266,9 +1276,10 @@ const Sirene = {
         nomLegal: r.nom_complet || r.nom_raison_sociale || '',
         names,
         cpFound: pick.code_postal || (usedEtab ? cp : '') || siege.code_postal || '',
-        villeFound: pick.libelle_commune || siege.libelle_commune || '',
-        adresseFound: streetOnly(pick) || streetOnly(siege),
-        effectif: Sirene.EFFECTIF[r.tranche_effectif_salarie] || '',
+        // Établissement ciblé : jamais l'adresse du siège à sa place
+        villeFound: pick.libelle_commune || (usedEtab ? '' : siege.libelle_commune) || '',
+        adresseFound: usedEtab ? streetOnly(pick) : (streetOnly(pick) || streetOnly(siege)),
+        effectif: Sirene.EFFECTIF[Sirene.trancheEtab(r, pick, siege)] || '',
         naf: pick.activite_principale || siege.activite_principale || r.activite_principale || '',
       };
     });
@@ -1521,10 +1532,16 @@ const Societeinfo = {
         if(phone) row.__siPhone = phone;
         let any = false;
         if(t.type === 'name') any = fill(row, cols.siret, inf.siret) || any;
-        any = fill(row, cols.adresse, inf.adresse) || any;
-        any = fill(row, cols.cp, inf.cp) || any;
-        any = fill(row, cols.ville, inf.ville) || any;
-        any = fill(row, cols.effectif, inf.effectif) || any;
+        // Societeinfo décrit le SIÈGE : adresse et effectif seulement si la ligne EST le siège
+        // (sinon une agence recevrait l'adresse et l'effectif de tout le groupe).
+        const rowSiret = cols.siret ? siretDigits(row[cols.siret]) : '';
+        const isSiege = !rowSiret || !inf.siret || rowSiret === inf.siret;
+        if(isSiege){
+          any = fill(row, cols.adresse, inf.adresse) || any;
+          any = fill(row, cols.cp, inf.cp) || any;
+          any = fill(row, cols.ville, inf.ville) || any;
+          any = fill(row, cols.effectif, inf.effectif) || any;
+        }
         if(!row.__nafCode && inf.naf){ row.__nafCode = inf.naf; row.__nafLabel = nafLabel(inf.naf, inf.nafLabel); any = true; }
         if(any) completed++;
       });
@@ -1838,6 +1855,10 @@ function buildOutput(){
 
   // Bloc texte décrivant un contact non importé (pour « Autres contacts »)
   const get = (src, h) => (src[h]==null ? '' : src[h]).toString().trim();
+  // Un contact sans nom, prénom, poste, portable ni civilité n'apporte rien : pas de bloc.
+  // (un numéro fixe va déjà dans « Numéro de téléphone » de l'entreprise)
+  const hasContactInfo = src => [cols.lastname, cols.firstname, 'Fonction', 'Civilité'].some(h => h && get(src, h))
+    || telKind(formatPhone(get(src, 'Téléphone portable prospect'))) === 'mobile';
   const contactBlock = (src, n) => {
     const lines = [`Contact ${n} :`];
     lines.push(`* Nom : ${cols.lastname ? properCase(get(src, cols.lastname)) : ''}`);
@@ -1876,7 +1897,9 @@ function buildOutput(){
   if(anyImportMeta){
     outCols.push('Marque', 'Source du contact');
     if(anySalonSource) outCols.push('Salon');
-    outCols.push('Réseau professionnel', 'Propriétaire');
+    // Réseau professionnel : seulement s'il a été demandé (source « Partenariats »)
+    if(fullRows.some(r => r.__importMeta && r.__importMeta.reseau)) outCols.push('Réseau professionnel');
+    outCols.push('Propriétaire');
   }
   if(anyPrincipal) outCols.push('E-mail principal');
   if(anySupp) outCols.push('E-mails supplémentaires');
@@ -1915,11 +1938,12 @@ function buildOutput(){
     const emailPrincipal = plan[i].principal;
     const emailSupp = plan[i].supp;
     const noteSrc = plan[i].companyContacts || plan[i].others;   // entreprise sans email -> tous ; sinon -> les doublons
-    let autresContacts = (noteSrc && noteSrc.length)
-      ? noteSrc.map((o, k) => contactBlock(o, k+1)).join('\n\n') : '';
+    const usefulSrc = (noteSrc || []).filter(hasContactInfo);
+    let autresContacts = usefulSrc.length
+      ? usefulSrc.map((o, k) => contactBlock(o, k+1)).join('\n\n') : '';
     // Ligne sans e-mail, pas déjà couverte ci-dessus (cas où d'autres contacts de la même
     // entreprise ONT un e-mail) : aucune info de contact en colonne, tout part en Notes.
-    if(!emailPrincipal && !plan[i].companyContacts && !autresContacts){
+    if(!emailPrincipal && !plan[i].companyContacts && !autresContacts && hasContactInfo(src)){
       autresContacts = contactBlock(src, 1);
     }
     // Sans e-mail, aucune colonne représentant LE CONTACT (par opposition à l'entreprise)
@@ -1960,7 +1984,8 @@ function buildOutput(){
       else if(c === 'E-mail principal') out[c] = emailPrincipal;
       else if(c === 'E-mails supplémentaires') out[c] = emailSupp;
       else if(c === 'Notes'){ out[c] = noteValue; if(autresContacts) out.__filled[c] = true; }
-      else if(c === COMPANY_COL_1 || c === COMPANY_COL_2) out[c] = companyName;
+      else if(c === COMPANY_COL_1) out[c] = companyName;
+      else if(c === COMPANY_COL_2) out[c] = emailPrincipal ? companyName : '';   // pas de contact (sans e-mail) -> vide
       else if(c === SI_PHONE_COL){ out[c] = telFixe; if(siFilled === c) out.__filled[c] = true; }
       else if(c === MOBILE_COL){ out[c] = telMobile; if(siFilled === c) out.__filled[c] = true; }
       else if(c === 'Code NAF'){ out[c] = src.__nafCode || ''; if(src.__nafCode) out.__filled[c] = true; }
@@ -1969,6 +1994,15 @@ function buildOutput(){
     });
     return out;
   }).filter(Boolean);
+
+  // Aucune colonne entièrement vide (Notes, téléphones, « Nom de l'entreprise - contact »,
+  // Prénom/Nom vidés faute d'e-mail…), sauf le nom de l'entreprise
+  outCols.filter(c => c !== COMPANY_COL_1).forEach(c => {
+    if(outCols.includes(c) && !rows.some(r => (r[c]||'').toString().trim())){
+      outCols.splice(outCols.indexOf(c), 1);
+      rows.forEach(r => { delete r[c]; });
+    }
+  });
 
   return { outCols, rows };
 }
